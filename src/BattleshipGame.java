@@ -113,4 +113,11 @@ public class BattleshipGame {
         }
         return sb.toString();
     }
+    public synchronized String getOwnBoardString (int playerNumber){
+        char[][] board=(playerNumber==1)?player1Board:player2Board;
+        StringBuilder sb=new StringBuilder();
+        for (char[]row:board)sb.append(row);
+        return sb.toString();
+   
+    }
 }
