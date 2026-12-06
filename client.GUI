@@ -1,0 +1,208 @@
+import javax.swing.*;
+import java.awt.*;
+import java.io.*;
+import java.net.Socket;
+import java.util.regex.*;
+
+// Swing GUI client. Left grid = enemy waters (click to fire), right grid = your fleet.
+// In the chat box type text to chat, or "/raw <message>" to send a raw line (to test bad input).
+public class ClientGUI extends JFrame {
+    private static final int N = 10;
+    private static final Color WATER = new Color(173, 216, 230), SHIP = Color.DARK_GRAY, HIT = new Color(220, 50, 50);
+    private final JButton[][] enemy = new JButton[N][N], mine = new JButton[N][N];
+    private final JTextField host = new JTextField("127.0.0.1", 9), port = new JTextField("5129", 5),
+            user = new JTextField(10), chatInput = new JTextField();
+    private final JButton connectBtn = new JButton("Connect"), sendBtn = new JButton("Send"),
+            statusBtn = new JButton("Status"), helpBtn = new JButton("Help"), playBtn = new JButton("Play again");
+    private final JLabel status = new JLabel("Not connected.");
+    private final JTextArea chat = new JTextArea(6, 40);
+    private Socket socket;
+    private PrintWriter out;
+    private boolean inGame, myTurn;
+
+    public ClientGUI() {
+        super("Battleship");
+        setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
+        JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        for (Component c : new Component[]{new JLabel("Host:"), host, new JLabel("Port:"), port,
+                new JLabel("Username:"), user, connectBtn}) top.add(c);
+        JPanel boards = new JPanel(new GridLayout(1, 2, 12, 0));
+        boards.add(board("Enemy waters (click to fire)", enemy, true));
+        boards.add(board("Your fleet", mine, false));
+        JPanel btns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+        for (JButton b : new JButton[]{sendBtn, statusBtn, helpBtn, playBtn}) btns.add(b);
+        JPanel input = new JPanel(new BorderLayout(4, 0));
+        input.add(chatInput);
+        input.add(btns, BorderLayout.EAST);
+        status.setFont(status.getFont().deriveFont(Font.BOLD, 14f));
+        chat.setEditable(false);
+        chat.setLineWrap(true);
+        JPanel bottom = new JPanel(new BorderLayout(4, 4));
+        bottom.add(status, BorderLayout.NORTH);
+        bottom.add(new JScrollPane(chat));
+        bottom.add(input, BorderLayout.SOUTH);
+        add(top, BorderLayout.NORTH);
+        add(boards);
+        add(bottom, BorderLayout.SOUTH);
+
+        setLoggedIn(false);
+        connectBtn.addActionListener(e -> connect());
+        user.addActionListener(e -> connect());
+        chatInput.addActionListener(e -> sendChatText());
+        sendBtn.addActionListener(e -> sendChatText());
+        statusBtn.addActionListener(e -> send("LIST"));
+        helpBtn.addActionListener(e -> send("HELP"));
+        playBtn.addActionListener(e -> { resetBoards(); send("PLAY"); playBtn.setEnabled(false); });
+        addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override public void windowClosing(java.awt.event.WindowEvent e) { send("quit"); System.exit(0); }
+        });
+        resetBoards();
+        pack();
+        setLocationRelativeTo(null);
+    }
+
+    // One 10x10 grid with A-J / 1-10 labels. Only the enemy grid is clickable.
+    private JPanel board(String title, JButton[][] cells, boolean clickable) {
+        JPanel grid = new JPanel(new GridLayout(N + 1, N + 1, 1, 1));
+        grid.add(new JLabel(""));
+        for (int c = 1; c <= N; c++) grid.add(new JLabel("" + c, SwingConstants.CENTER));
+        for (int r = 0; r < N; r++) {
+            grid.add(new JLabel("" + (char) ('A' + r), SwingConstants.CENTER));
+            for (int c = 0; c < N; c++) {
+                JButton b = cells[r][c] = new JButton();
+                b.setPreferredSize(new Dimension(30, 30));
+                b.setMargin(new Insets(0, 0, 0, 0));
+                b.setOpaque(true);
+                final int row = r, col = c;
+                if (clickable) b.addActionListener(e -> fire(row, col)); else b.setFocusable(false);
+                grid.add(b);
+            }
+        }
+        JPanel p = new JPanel(new BorderLayout());
+        p.add(new JLabel(title, SwingConstants.CENTER), BorderLayout.NORTH);
+        p.add(grid);
+        return p;
+    }
+
+    private void resetBoards() {
+        for (JButton[][] board : new JButton[][][]{enemy, mine})
+            for (JButton[] row : board) for (JButton b : row) paint(b, WATER, "");
+    }
+
+    private void paint(JButton b, Color color, String text) { b.setBackground(color); b.setText(text); }
+
+    private void setLoggedIn(boolean on) {
+        for (JComponent c : new JComponent[]{chatInput, sendBtn, statusBtn, helpBtn}) c.setEnabled(on);
+        playBtn.setEnabled(false);
+    }
+
+    // ---- networking ----
+    private void connect() {
+        String name = user.getText().trim();
+        if (socket != null || name.isEmpty()) return;
+        try {
+            socket = new Socket(host.getText().trim(), Integer.parseInt(port.getText().trim()));
+            BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+            out = new PrintWriter(socket.getOutputStream(), true);
+            Thread reader = new Thread(() -> {
+                try {
+                    String line;
+                    while ((line = in.readLine()) != null) { String m = line; SwingUtilities.invokeLater(() -> handle(m)); }
+                } catch (IOException ignored) { }
+                SwingUtilities.invokeLater(this::disconnected);
+            });
+            reader.setDaemon(true);
+            reader.start();
+            send(name); // the server's first question is the username
+            connectBtn.setEnabled(false);
+            status.setText("Connected. Logging in...");
+        } catch (Exception e) {
+            socket = null;
+            JOptionPane.showMessageDialog(this, "Could not connect: " + e.getMessage());
+        }
+    }
+
+    private void send(String msg) { if (out != null) out.println(msg); }
+
+    private void disconnected() {
+        inGame = myTurn = false;
+        try { socket.close(); } catch (Exception ignored) { }
+        socket = null;
+        connectBtn.setEnabled(true);
+        setLoggedIn(false);
+        say("Disconnected from server.");
+    }
+
+    // ---- messages from the server ----
+    private void handle(String line) {
+        if (line.startsWith("{")) { // game reply, e.g. {"status": "ERROR", "message": "Not your turn!"}
+            Matcher s = Pattern.compile("\"status\"\\s*:\\s*\"(\\w+)\"").matcher(line);
+            Matcher m = Pattern.compile("\"message\"\\s*:\\s*\"(.*?)\"").matcher(line);
+            if (s.find() && (s.group(1).equals("ERROR") || s.group(1).equals("RETRY")) && m.find()) say("Error: " + m.group(1));
+            return;
+        }
+        String[] p = line.split(" ", 2);
+        String arg = p.length > 1 ? p[1] : "";
+        switch (p[0]) {
+            case "LOGIN_SUCCESS:": setLoggedIn(true); say("Logged in. " + arg); break;
+            case "WAITING": say(arg); break;
+            case "GAME_START": resetBoards(); inGame = true; playBtn.setEnabled(false); say("Game started against " + arg + "!"); break;
+            case "MYBOARD":
+                for (int i = 0; i < arg.length() && i < N * N; i++) if (arg.charAt(i) == 'S') mine[i / N][i % N].setBackground(SHIP);
+                break;
+            case "YOUR_TURN": myTurn = true; status.setText("Your turn - click a cell in Enemy waters."); break;
+            case "OPPONENT_TURN": myTurn = false; status.setText("Opponent's turn..."); break;
+            case "RESULT": shot(enemy, arg, "You fired at "); break;
+            case "INCOMING": shot(mine, arg, "Opponent fired at "); break;
+            case "WIN": endGame("YOU WIN! All enemy ships destroyed."); break;
+            case "LOSE": endGame("You lost. All your ships were destroyed."); break;
+            case "OPPONENT_LEFT": endGame(arg); break;
+            case "CHAT": log(arg.replaceFirst(" ", ": ")); break;
+            case "ERROR": say("Error: " + arg); break;
+            case "STATUS": case "HELP": log(arg); break; // lines of LIST / HELP
+            default: log(line);
+        }
+    }
+
+    // arg = "<row> <col> HIT|MISS"
+    private void shot(JButton[][] board, String arg, String who) {
+        String[] a = arg.split(" ");
+        int r = Integer.parseInt(a[0]), c = Integer.parseInt(a[1]);
+        boolean hit = a[2].equals("HIT");
+        paint(board[r][c], hit ? HIT : Color.WHITE, hit ? "X" : "O");
+        log(who + (char) ('A' + r) + (c + 1) + ": " + a[2]);
+    }
+
+    private void endGame(String msg) {
+        inGame = myTurn = false;
+        playBtn.setEnabled(true);
+        say(msg);
+        JOptionPane.showMessageDialog(this, msg, "Game over", JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    // ---- UI actions ----
+    private void fire(int r, int c) {
+        if (!inGame) status.setText("You are not in a game yet.");
+        else if (!myTurn) status.setText("Not your turn!");
+        else send("FIRE " + (char) ('A' + r) + (c + 1));
+    }
+
+    private void sendChatText() {
+        String t = chatInput.getText().trim();
+        chatInput.setText("");
+        if (t.startsWith("/raw ")) send(t.substring(5));
+        else if (!t.isEmpty()) send("CHAT " + t);
+    }
+
+    private void say(String s) { status.setText(s); log(s); }
+
+    private void log(String s) {
+        chat.append(s + "\n");
+        chat.setCaretPosition(chat.getDocument().getLength());
+    }
+
+    public static void main(String[] args) throws Exception {
+        UIManager.setLookAndFeel(UIManager.getCrossPlatformLookAndFeelClassName());
+        SwingUtilities.invokeLater(() -> new ClientGUI().setVisible(true));
+    }
+}
